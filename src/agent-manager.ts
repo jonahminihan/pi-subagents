@@ -114,6 +114,51 @@ export class AgentManager {
     return id;
   }
 
+  /**
+   * Register an externally-run background agent (for example, a pi process in a cmux pane).
+   * The starter is responsible for launching the external process and may return a promise
+   * that resolves when it finishes. Concurrency queueing is intentionally bypassed because
+   * the external host owns execution.
+   */
+  spawnExternal(
+    type: SubagentType,
+    description: string,
+    starter: (record: AgentRecord) => Promise<string> | string,
+  ): string {
+    const id = randomUUID().slice(0, 17);
+    const record: AgentRecord = {
+      id,
+      type,
+      description,
+      status: "running",
+      toolUses: 0,
+      startedAt: Date.now(),
+      external: true,
+    };
+    this.agents.set(id, record);
+    this.onStart?.(record);
+
+    const promise = Promise.resolve()
+      .then(() => starter(record))
+      .then((result) => {
+        if (record.status !== "stopped") record.status = "completed";
+        record.result = result;
+        record.completedAt ??= Date.now();
+        this.onComplete?.(record);
+        return result;
+      })
+      .catch((err) => {
+        if (record.status !== "stopped") record.status = "error";
+        record.error = err instanceof Error ? err.message : String(err);
+        record.completedAt ??= Date.now();
+        this.onComplete?.(record);
+        return "";
+      });
+
+    record.promise = promise;
+    return id;
+  }
+
   /** Actually start an agent (called immediately or from queue drain). */
   private startAgent(id: string, record: AgentRecord, { pi, ctx, type, prompt, options }: SpawnArgs) {
     record.status = "running";
@@ -296,6 +341,12 @@ export class AgentManager {
     return this.agents.get(id);
   }
 
+  upsertExternalRecord(record: AgentRecord): void {
+    const existing = this.agents.get(record.id);
+    if (existing?.session || existing?.promise) return;
+    this.agents.set(record.id, { ...existing, ...record, external: true });
+  }
+
   listAgents(): AgentRecord[] {
     return [...this.agents.values()].sort(
       (a, b) => b.startedAt - a.startedAt,
@@ -315,7 +366,11 @@ export class AgentManager {
     }
 
     if (record.status !== "running") return false;
-    record.abortController?.abort();
+    if (record.externalStop) {
+      void Promise.resolve(record.externalStop()).catch(() => {});
+    } else {
+      record.abortController?.abort();
+    }
     record.status = "stopped";
     record.completedAt = Date.now();
     return true;
@@ -371,7 +426,11 @@ export class AgentManager {
     // Abort running agents
     for (const record of this.agents.values()) {
       if (record.status === "running") {
-        record.abortController?.abort();
+        if (record.externalStop) {
+          void Promise.resolve(record.externalStop()).catch(() => {});
+        } else {
+          record.abortController?.abort();
+        }
         record.status = "stopped";
         record.completedAt = Date.now();
         count++;

@@ -85,6 +85,12 @@ export interface AgentRecord {
   outputFile?: string;
   /** Cleanup function for the output file stream subscription. */
   outputCleanup?: () => void;
+  /** True when the agent is running as an external process (e.g. in cmux). */
+  external?: boolean;
+  /** External runner metadata. */
+  externalInfo?: { surfaceRef?: string; paneRef?: string; statusFile?: string; promptFile?: string; resultFile?: string };
+  /** Stop hook for an external runner. */
+  externalStop?: () => void | Promise<void>;
 }
 
 /** Details attached to custom notification messages for visual rendering. */

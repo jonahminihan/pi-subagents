@@ -10,7 +10,9 @@
  *   /agents                 — Interactive agent management menu
  */
 
-import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir } from "@mariozechner/pi-coding-agent";
 import { Text } from "@mariozechner/pi-tui";
@@ -52,6 +54,221 @@ function textResult(msg: string, details?: AgentDetails) {
 function safeFormatTokens(session: { getSessionStats(): { tokens: { total: number } } } | undefined): string {
   if (!session) return "";
   try { return formatTokens(session.getSessionStats().tokens.total); } catch { return ""; }
+}
+
+/** Shell-quote a string for use in the command sent to a cmux terminal. */
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/** Extract the first cmux ref of the requested kind from CLI output. */
+function firstCmuxRef(output: string, kind: "pane" | "surface"): string | undefined {
+  return output.match(new RegExp(`${kind}:[0-9]+`))?.[0];
+}
+
+function execFileText(file: string, args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, (err, stdout, stderr) => {
+      if (err) reject(new Error(stderr?.trim() || err.message));
+      else resolve(stdout);
+    });
+  });
+}
+
+function cmuxSend(surfaceRef: string, text: string): Promise<void> {
+  return execFileText("cmux", ["send", "--surface", surfaceRef, text]).then(() => undefined);
+}
+
+const CMUX_COMPLETION_MARKER = "<promise>COMPLETE</promise>";
+
+function getCmuxRegistryFile(): string | undefined {
+  if (process.env.PI_SUBAGENTS_CMUX_REGISTRY) return process.env.PI_SUBAGENTS_CMUX_REGISTRY;
+  if (!process.env.CMUX_WORKSPACE_ID && !process.env.PI_SUBAGENTS_FORCE_CMUX) return undefined;
+  return join(tmpdir(), `pi-subagents-cmux-${process.env.CMUX_WORKSPACE_ID || "default"}.jsonl`);
+}
+
+function appendCmuxRegistry(record: AgentRecord): void {
+  const registry = getCmuxRegistryFile();
+  if (!registry) return;
+  const snapshot: AgentRecord = {
+    id: record.id,
+    type: record.type,
+    description: record.description,
+    status: record.status,
+    result: record.result,
+    error: record.error,
+    toolUses: record.toolUses,
+    startedAt: record.startedAt,
+    completedAt: record.completedAt,
+    external: true,
+    externalInfo: record.externalInfo,
+  };
+  try { appendFileSync(registry, JSON.stringify(snapshot) + "\n", "utf-8"); } catch {}
+}
+
+function loadCmuxRegistry(): AgentRecord[] {
+  const registry = getCmuxRegistryFile();
+  if (!registry || !existsSync(registry)) return [];
+  const byId = new Map<string, AgentRecord>();
+  try {
+    for (const line of readFileSync(registry, "utf-8").split("\n")) {
+      if (!line.trim()) continue;
+      const record = JSON.parse(line) as AgentRecord;
+      byId.set(record.id, record);
+    }
+  } catch {}
+  return [...byId.values()];
+}
+
+async function cmuxSurfaceExists(paneRef: string, surfaceRef: string): Promise<boolean> {
+  try {
+    const output = await execFileText("cmux", ["list-pane-surfaces", "--pane", paneRef]);
+    return output.includes(surfaceRef);
+  } catch {
+    return false;
+  }
+}
+
+async function canLaunchCmuxPane(): Promise<boolean> {
+  if (process.env.PI_SUBAGENTS_FORCE_CMUX || process.env.CMUX_WORKSPACE_ID) return true;
+  try {
+    // Some terminals launched by cmux do not expose CMUX_WORKSPACE_ID to child
+    // processes. The CLI can still infer caller context from the terminal.
+    await execFileText("cmux", ["identify"]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Best-effort: when running inside cmux, open a split pane with a pi instance
+ * started on the delegated prompt.
+ */
+async function launchExternalPiInCmux(record: AgentRecord, displayName: string, prompt: string, cwd: string, config?: AgentConfig, options?: { provider?: string; modelId?: string; apiKey?: string; thinking?: string; isolated?: boolean }): Promise<string> {
+  if (!(await canLaunchCmuxPane())) return Promise.reject(new Error("Not running inside cmux"));
+
+  const promptFile = join(tmpdir(), `pi-subagent-${record.id}-prompt.md`);
+  const statusFile = join(tmpdir(), `pi-subagent-${record.id}-status`);
+  const resultFile = join(tmpdir(), `pi-subagent-${record.id}-screen.txt`);
+  const apiKeyFile = options?.apiKey ? join(tmpdir(), `pi-subagent-${record.id}-env.sh`) : undefined;
+  record.externalInfo = { promptFile, statusFile, resultFile };
+
+  const paneSystemPrompt = [
+    `You are running as the ${displayName} sub-agent spawned by a parent pi session.`,
+    `Sub-agent id: ${record.id}`,
+    config?.systemPrompt,
+    `Completion signaling: do not mention or print any promise/completion XML tag while planning, working, summarizing progress, or before all required tool calls/work are finished. Only after the delegated task is fully complete, verified, and you do not need user input, append the completion marker as the final line of your final answer: an XML tag named promise whose text content is COMPLETE. If you ask any question, request approval, request clarification, list decisions for the user to make, say you can proceed once something is answered/approved, or otherwise need user input, the delegated task is not complete and you must not emit any promise/completion XML tag.`,
+  ].filter(Boolean).join("\n\n");
+  writeFileSync(promptFile, paneSystemPrompt, "utf-8");
+  if (apiKeyFile && options?.apiKey) {
+    writeFileSync(apiKeyFile, `export PI_SUBAGENT_API_KEY=${shellQuote(options.apiKey)}\n`, { encoding: "utf-8", mode: 0o600 });
+  }
+
+  return new Promise((resolve, reject) => {
+    execFile("cmux", ["new-pane", "--type", "terminal", "--direction", "right"], (newPaneErr, newPaneStdout) => {
+      if (newPaneErr) { reject(newPaneErr); return; }
+      const paneRef = firstCmuxRef(newPaneStdout, "pane");
+      if (!paneRef) { reject(new Error("cmux did not return a pane ref")); return; }
+      record.externalInfo = { ...record.externalInfo, paneRef };
+
+      execFile("cmux", ["list-pane-surfaces", "--pane", paneRef], (listErr, listStdout) => {
+        if (listErr) { reject(listErr); return; }
+        const surfaceRef = firstCmuxRef(listStdout, "surface");
+        if (!surfaceRef) { reject(new Error("cmux did not return a surface ref")); return; }
+        record.externalInfo = { ...record.externalInfo, surfaceRef };
+        appendCmuxRegistry(record);
+
+        const title = `${displayName}: ${record.description}`.slice(0, 80);
+        const systemPromptFlag = config?.promptMode === "append" ? "--append-system-prompt" : "--system-prompt";
+        const systemPromptArg = config?.promptMode === "append" ? promptFile : paneSystemPrompt;
+        const piArgs = [
+          systemPromptFlag, shellQuote(systemPromptArg),
+          options?.provider ? `--provider ${shellQuote(options.provider)}` : undefined,
+          options?.modelId ? `--model ${shellQuote(options.modelId)}` : undefined,
+          apiKeyFile ? `--api-key "$PI_SUBAGENT_API_KEY"` : undefined,
+          options?.thinking ? `--thinking ${shellQuote(options.thinking)}` : undefined,
+          options?.isolated ? "--no-extensions" : undefined,
+          shellQuote(prompt),
+        ].filter(Boolean).join(" ");
+        const envExports = [
+          "export PI_SUBAGENTS_FORCE_CMUX=1",
+          process.env.CMUX_WORKSPACE_ID ? `export CMUX_WORKSPACE_ID=${shellQuote(process.env.CMUX_WORKSPACE_ID)}` : undefined,
+          process.env.CMUX_SOCKET_PATH ? `export CMUX_SOCKET_PATH=${shellQuote(process.env.CMUX_SOCKET_PATH)}` : undefined,
+          process.env.CMUX_SOCKET_PASSWORD ? `export CMUX_SOCKET_PASSWORD=${shellQuote(process.env.CMUX_SOCKET_PASSWORD)}` : undefined,
+          getCmuxRegistryFile() ? `export PI_SUBAGENTS_CMUX_REGISTRY=${shellQuote(getCmuxRegistryFile()!)}` : undefined,
+        ].filter(Boolean);
+        const command = [
+          ...envExports,
+          `cd ${shellQuote(cwd)}`,
+          `rm -f ${shellQuote(statusFile)} ${shellQuote(resultFile)}`,
+          apiKeyFile ? `. ${shellQuote(apiKeyFile)}; rm -f ${shellQuote(apiKeyFile)}` : undefined,
+          `pi ${piArgs}`,
+          `exit_code=$?`,
+          `cmux read-screen --surface ${shellQuote(surfaceRef)} --scrollback --lines 2000 > ${shellQuote(resultFile)} 2>/dev/null || true`,
+          `printf 'completed:%s' "$exit_code" > ${shellQuote(statusFile)}`,
+        ].filter(Boolean).join("; ") + "\n";
+
+        record.externalStop = () => cmuxSend(surfaceRef, "\x03");
+        execFile("cmux", ["rename-tab", "--surface", surfaceRef, title], () => {});
+        execFile("cmux", ["send", "--surface", surfaceRef, command], (sendErr) => {
+          if (sendErr) { reject(sendErr); return; }
+          const timer = setInterval(() => {
+            if (existsSync(statusFile)) {
+              clearInterval(timer);
+              const captured = existsSync(resultFile) ? readFileSync(resultFile, "utf-8").trim() : "";
+              const status = readFileSync(statusFile, "utf-8").trim();
+              const exitCode = Number(status.split(":")[1] ?? "0");
+              if (captured.includes(CMUX_COMPLETION_MARKER)) {
+                void execFileText("cmux", ["close-surface", "--surface", surfaceRef]).catch(() => undefined);
+              }
+              record.result = captured || undefined;
+              record.status = exitCode ? "error" : "completed";
+              record.completedAt = Date.now();
+              if (exitCode) record.error = captured || `External pi process exited with code ${exitCode} in cmux pane ${paneRef}.`;
+              appendCmuxRegistry(record);
+              if (exitCode) {
+                reject(new Error(record.error));
+              } else {
+                resolve(captured || `External pi process completed in cmux pane ${paneRef}.`);
+              }
+              return;
+            }
+            void (async () => {
+              const exists = await cmuxSurfaceExists(paneRef, surfaceRef);
+              if (!exists || record.status !== "running") {
+                if (record.status === "running") {
+                  clearInterval(timer);
+                  record.status = "stopped";
+                  record.completedAt = Date.now();
+                  resolve(`External cmux pane ${paneRef} was closed before the agent completed.`);
+                }
+                return;
+              }
+
+              // Child agents can explicitly signal that the delegated task is
+              // done while leaving the interactive pi process alive. In that
+              // case capture output, mark completion, and close the pane.
+              try {
+                const screen = await execFileText("cmux", ["read-screen", "--surface", surfaceRef, "--scrollback", "--lines", "2000"]);
+                if (screen.includes(CMUX_COMPLETION_MARKER)) {
+                  clearInterval(timer);
+                  writeFileSync(resultFile, screen, "utf-8");
+                  writeFileSync(statusFile, "completed:0", "utf-8");
+                  record.status = "completed";
+                  record.result = screen.trim();
+                  record.completedAt = Date.now();
+                  appendCmuxRegistry(record);
+                  void execFileText("cmux", ["close-surface", "--surface", surfaceRef]).catch(() => undefined);
+                  resolve(screen.trim() || `External pi process completed in cmux pane ${paneRef}.`);
+                }
+              } catch {}
+            })();
+          }, 1000);
+        });
+      });
+    });
+  });
 }
 
 /**
@@ -798,6 +1015,11 @@ Guidelines:
         if (!existing) {
           return textResult(`Agent not found: "${params.resume}". It may have been cleaned up.`);
         }
+        if (existing.external && existing.externalInfo?.surfaceRef && existing.status === "running") {
+          await cmuxSend(existing.externalInfo.surfaceRef, `${params.prompt}\n`);
+          pi.events.emit("subagents:steered", { id: existing.id, message: params.prompt });
+          return textResult(`Prompt sent to external cmux agent ${existing.id}.`);
+        }
         if (!existing.session) {
           return textResult(`Agent "${params.resume}" has no active session to resume.`);
         }
@@ -809,6 +1031,58 @@ Guidelines:
           record.result?.trim() || record.error?.trim() || "No output.",
           buildDetails(detailBase, record),
         );
+      }
+
+      // cmux execution: when available, the visible pane is the actual runner.
+      // This applies to both background and foreground Agent calls; foreground
+      // calls wait for that pane to finish, preserving normal foreground semantics.
+      if (await canLaunchCmuxPane()) {
+        // Do not block pane creation on auth resolution. Some providers may
+        // refresh OAuth/network state here; if that stalls/fails, the cmux
+        // runner should still open and report the provider error visibly.
+        const authPromise = model
+          ? Promise.race([
+            ctx.modelRegistry.getApiKeyAndHeaders(model).catch(() => undefined),
+            new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 1500)),
+          ])
+          : Promise.resolve(undefined);
+        const id = manager.spawnExternal(subagentType, params.description, async (record) => {
+          const auth = await authPromise;
+          return launchExternalPiInCmux(record, displayName, params.prompt, ctx.cwd, customConfig, {
+            provider: model?.provider,
+            modelId: model?.id,
+            apiKey: auth?.ok ? auth.apiKey : undefined,
+            thinking,
+            isolated,
+          });
+        });
+        pi.events.emit("subagents:created", {
+          id,
+          type: subagentType,
+          description: params.description,
+          isBackground: runInBackground,
+        });
+
+        if (runInBackground) {
+          return textResult(
+            `Agent started in a new cmux pane.\n` +
+            `Agent ID: ${id}\n` +
+            `Type: ${displayName}\n` +
+            `Description: ${params.description}\n` +
+            `\nThe cmux pane's pi process is the agent runner.`,
+            { ...detailBase, toolUses: 0, tokens: "", durationMs: 0, status: "background" as const, agentId: id },
+          );
+        }
+
+        const record = manager.getRecord(id)!;
+        await record.promise;
+        let paneOutput = record.result?.trim() || record.error?.trim() || "No output.";
+        if (record.externalInfo?.surfaceRef) {
+          try {
+            paneOutput = (await execFileText("cmux", ["read-screen", "--surface", record.externalInfo.surfaceRef, "--scrollback", "--lines", "2000"])).trim() || paneOutput;
+          } catch {}
+        }
+        return textResult(paneOutput, buildDetails(detailBase, record));
       }
 
       // Background execution
@@ -1002,7 +1276,11 @@ Guidelines:
       ),
     }),
     execute: async (_toolCallId, params, _signal, _onUpdate, _ctx) => {
-      const record = manager.getRecord(params.agent_id);
+      let record = manager.getRecord(params.agent_id);
+      if (!record) {
+        record = loadCmuxRegistry().find(r => r.id === params.agent_id);
+        if (record) manager.upsertExternalRecord(record);
+      }
       if (!record) {
         return textResult(`Agent not found: "${params.agent_id}". It may have been cleaned up.`);
       }
@@ -1020,6 +1298,16 @@ Guidelines:
       const displayName = getDisplayName(record.type);
       const duration = formatDuration(record.startedAt, record.completedAt);
       const tokens = safeFormatTokens(record.session);
+      let externalScreen: string | undefined;
+      if (record.externalInfo?.surfaceRef) {
+        try {
+          externalScreen = await execFileText("cmux", ["read-screen", "--surface", record.externalInfo.surfaceRef, "--scrollback", "--lines", params.verbose ? "2000" : "200"]);
+        } catch {
+          if (record.externalInfo.resultFile && existsSync(record.externalInfo.resultFile)) {
+            externalScreen = readFileSync(record.externalInfo.resultFile, "utf-8");
+          }
+        }
+      }
       const toolStats = tokens ? `Tool uses: ${record.toolUses} | ${tokens}` : `Tool uses: ${record.toolUses}`;
 
       let output =
@@ -1027,7 +1315,9 @@ Guidelines:
         `Type: ${displayName} | Status: ${record.status} | ${toolStats} | Duration: ${duration}\n` +
         `Description: ${record.description}\n\n`;
 
-      if (record.status === "running") {
+      if (record.external && externalScreen) {
+        output += (record.status === "running" ? "Agent is still running in cmux. Current pane output:\n\n" : "Final cmux pane output:\n\n") + externalScreen.trim();
+      } else if (record.status === "running") {
         output += "Agent is still running. Use wait: true or check back later.";
       } else if (record.status === "error") {
         output += `Error: ${record.error}`;
@@ -1076,6 +1366,15 @@ Guidelines:
       }
       if (record.status !== "running") {
         return textResult(`Agent "${params.agent_id}" is not running (status: ${record.status}). Cannot steer a non-running agent.`);
+      }
+      if (record.external && record.externalInfo?.surfaceRef) {
+        try {
+          await cmuxSend(record.externalInfo.surfaceRef, `${params.message}\n`);
+          pi.events.emit("subagents:steered", { id: record.id, message: params.message });
+          return textResult(`Steering message sent to external cmux agent ${record.id}.`);
+        } catch (err) {
+          return textResult(`Failed to steer external cmux agent: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
       if (!record.session) {
         // Session not ready yet — queue the steer for delivery once initialized
@@ -1128,6 +1427,7 @@ Guidelines:
     const options: string[] = [];
 
     // Running agents entry (only if there are active agents)
+    for (const record of loadCmuxRegistry()) manager.upsertExternalRecord(record);
     const agents = manager.listAgents();
     if (agents.length > 0) {
       const running = agents.filter(a => a.status === "running" || a.status === "queued").length;
@@ -1222,6 +1522,7 @@ Guidelines:
   }
 
   async function showRunningAgents(ctx: ExtensionCommandContext) {
+    for (const record of loadCmuxRegistry()) manager.upsertExternalRecord(record);
     const agents = manager.listAgents();
     if (agents.length === 0) {
       ctx.ui.notify("No agents.", "info");
@@ -1249,6 +1550,20 @@ Guidelines:
 
   async function viewAgentConversation(ctx: ExtensionCommandContext, record: AgentRecord) {
     if (!record.session) {
+      if (record.external) {
+        let transcript = "";
+        if (record.externalInfo?.surfaceRef) {
+          try {
+            transcript = await execFileText("cmux", ["read-screen", "--surface", record.externalInfo.surfaceRef, "--scrollback", "--lines", "2000"]);
+          } catch {}
+        }
+        if (!transcript && record.externalInfo?.resultFile && existsSync(record.externalInfo.resultFile)) {
+          transcript = readFileSync(record.externalInfo.resultFile, "utf-8");
+        }
+        if (!transcript) transcript = `External agent is ${record.status}; no cmux transcript is available.`;
+        await ctx.ui.editor(`External agent ${record.id}`, transcript);
+        return;
+      }
       ctx.ui.notify(`Agent is ${record.status === "queued" ? "queued" : "expired"} — no session available.`, "info");
       return;
     }
