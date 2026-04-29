@@ -20,6 +20,7 @@ import { Type } from "@sinclair/typebox";
 import { AgentManager } from "./agent-manager.js";
 import { getAgentConversation, getDefaultMaxTurns, getGraceTurns, normalizeMaxTurns, setDefaultMaxTurns, setGraceTurns, steerAgent } from "./agent-runner.js";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getAllTypes, getAvailableTypes, getDefaultAgentNames, getUserAgentNames, registerAgents, resolveType } from "./agent-types.js";
+import { createRightmostCmuxPane } from "./cmux-pane.js";
 import { registerRpcHandlers } from "./cross-extension-rpc.js";
 import { loadCustomAgents } from "./custom-agents.js";
 import { GroupJoinManager } from "./group-join.js";
@@ -166,8 +167,7 @@ async function launchExternalPiInCmux(record: AgentRecord, displayName: string, 
   }
 
   return new Promise((resolve, reject) => {
-    execFile("cmux", ["new-pane", "--type", "terminal", "--direction", "right"], (newPaneErr, newPaneStdout) => {
-      if (newPaneErr) { reject(newPaneErr); return; }
+    createRightmostCmuxPane(execFileText).then((newPaneStdout) => {
       const paneRef = firstCmuxRef(newPaneStdout, "pane");
       if (!paneRef) { reject(new Error("cmux did not return a pane ref")); return; }
       record.externalInfo = { ...record.externalInfo, paneRef };
